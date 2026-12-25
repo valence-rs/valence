@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt::Display;
 
 use crate::validations::{utf8_char_width, CONT_MASK, TAG_CONT};
 use crate::{JavaStr, JavaString, Utf8Error};
@@ -35,6 +36,42 @@ impl JavaStr {
         }
     }
 
+    /// Reads Java's [modified UTF-8](https://docs.oracle.com/javase/8/docs/api/java/io/DataInput.html#modified-utf-8) format into a [`std::io::Write`].
+    ///
+    /// ```
+    /// # use std::borrow::Cow;
+    /// # use java_string::{JavaCodePoint, JavaStr, JavaString};
+    ///
+    /// let result = JavaStr::from_modified_utf8("Hello World!".as_bytes()).unwrap();
+    /// assert!(matches!(result, Cow::Borrowed(_)));
+    /// assert_eq!(JavaStr::from_str("Hello World!"), result);
+    ///
+    /// let result = JavaStr::from_modified_utf8(&[
+    ///     0x61, 0x62, 0x63, 0xc0, 0x80, 0xe2, 0x84, 0x9d, 0xed, 0xa0, 0xbd, 0xed, 0xb2, 0xa3, 0xed,
+    ///     0xa0, 0x80,
+    /// ])
+    /// .unwrap();
+    /// assert!(matches!(result, Cow::Owned(_)));
+    /// let mut expected = JavaString::from("abc\0ℝ💣");
+    /// expected.push_java(JavaCodePoint::from_u32(0xd800).unwrap());
+    /// assert_eq!(expected, result);
+    ///
+    /// let result = JavaStr::from_modified_utf8(&[0xed]);
+    /// assert!(result.is_err());
+    /// ```
+    #[inline]
+    pub fn read_modified_utf8<W: std::io::Write>(
+        w: &mut W,
+        bytes: &[u8],
+    ) -> Result<(), IoOrUtf8Error> {
+        match JavaStr::from_full_utf8(bytes) {
+            Ok(str) => w.write_all(str.as_bytes())?,
+            Err(_) => JavaString::read_modified_utf8_internal(w, bytes)?,
+        }
+
+        Ok(())
+    }
+
     /// Converts to Java's [modified UTF-8](https://docs.oracle.com/javase/8/docs/api/java/io/DataInput.html#modified-utf-8) format.
     ///
     /// ```
@@ -69,27 +106,64 @@ impl JavaStr {
     fn to_modified_utf8_internal(&self) -> Vec<u8> {
         let bytes = self.as_bytes();
         let mut encoded = Vec::with_capacity((bytes.len() + bytes.len()) >> 2);
+        // Vec<u8>'s implementation of std::io::Write never returns an error.
+        self.write_modified_utf8_internal(&mut encoded).unwrap();
+        encoded
+    }
+
+    /// Writes to a [`std::io::Write`] in Java's [modified UTF-8](https://docs.oracle.com/javase/8/docs/api/java/io/DataInput.html#modified-utf-8) format.
+    ///
+    /// ```
+    /// # use std::borrow::Cow;
+    /// # use java_string::{JavaCodePoint, JavaStr, JavaString};
+    ///
+    /// let str = JavaStr::from_str("Hello World!");
+    /// let mut buf = Vec::new();
+    /// str.write_modified_utf8(&mut buf);
+    /// assert_eq!(buf, b"Hello World!");
+    ///
+    /// let mut str = JavaString::from("abc\0ℝ💣");
+    /// str.push_java(JavaCodePoint::from_u32(0xd800).unwrap());
+    /// let mut buf = Vec::new();
+    /// str.write_modified_utf8(&mut buf);
+    /// let expected = [
+    ///     0x61, 0x62, 0x63, 0xc0, 0x80, 0xe2, 0x84, 0x9d, 0xed, 0xa0, 0xbd, 0xed, 0xb2, 0xa3, 0xed,
+    ///     0xa0, 0x80,
+    /// ];
+    /// assert_eq!(buf, &expected);
+    /// ```
+    #[inline]
+    pub fn write_modified_utf8<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        if is_valid_cesu8(self) {
+            w.write_all(self.as_bytes())
+        } else {
+            self.write_modified_utf8_internal(w)
+        }
+    }
+
+    fn write_modified_utf8_internal<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        let bytes = self.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
             if b == 0 {
-                encoded.extend([0xc0, 0x80]);
+                w.write_all(&[0xc0, 0x80])?;
                 i += 1;
             } else if b < 128 {
                 // Pass ASCII through quickly.
-                encoded.push(b);
+                w.write_all(&[b])?;
                 i += 1;
             } else {
                 // Figure out how many bytes we need for this character.
-                let w = utf8_char_width(b);
+                let width = utf8_char_width(b);
                 let char_bytes = unsafe {
                     // SAFETY: input must be valid semi UTF-8, so there must be at least w more
                     // bytes from i
-                    bytes.get_unchecked(i..i + w)
+                    bytes.get_unchecked(i..i + width)
                 };
-                if w != 4 {
+                if width != 4 {
                     // Pass through short UTF-8 sequences unmodified.
-                    encoded.extend(char_bytes.iter().copied())
+                    w.write_all(char_bytes)?;
                 } else {
                     // Encode 4-byte sequences as 6 bytes
                     let s = unsafe {
@@ -101,13 +175,14 @@ impl JavaStr {
                         s.chars().next().unwrap_unchecked().as_u32() - 0x10000
                     };
                     let s = [((c >> 10) as u16) | 0xd800, ((c & 0x3ff) as u16) | 0xdc00];
-                    encoded.extend(enc_surrogate(s[0]));
-                    encoded.extend(enc_surrogate(s[1]));
+                    w.write_all(&enc_surrogate(s[0]))?;
+                    w.write_all(&enc_surrogate(s[1]))?;
                 }
-                i += w;
+                i += width;
             }
         }
-        encoded
+
+        Ok(())
     }
 }
 
@@ -123,9 +198,28 @@ impl JavaString {
         }
     }
 
+    #[inline]
     fn from_modified_utf8_internal(slice: &[u8]) -> Result<JavaString, Utf8Error> {
-        let mut offset = 0;
         let mut decoded = Vec::with_capacity(slice.len() + 1);
+
+        match Self::read_modified_utf8_internal(&mut decoded, slice) {
+            Ok(()) => {}
+            Err(IoOrUtf8Error::Utf8(e)) => return Err(e),
+            // Vec<u8>'s implementation of std::io::Write never returns an error.
+            Err(IoOrUtf8Error::Io(_)) => unreachable!(),
+        }
+
+        unsafe {
+            // SAFETY: we built a semi UTF-8 encoded string
+            Ok(JavaString::from_semi_utf8_unchecked(decoded))
+        }
+    }
+
+    fn read_modified_utf8_internal<W: std::io::Write>(
+        decoded: &mut W,
+        slice: &[u8],
+    ) -> Result<(), IoOrUtf8Error> {
+        let mut offset = 0;
 
         while let Some(&first) = slice.get(offset) {
             let old_offset = offset;
@@ -136,7 +230,8 @@ impl JavaString {
                     return Err(Utf8Error {
                         valid_up_to: old_offset,
                         error_len: $error_len,
-                    })
+                    }
+                    .into())
                 };
             }
 
@@ -167,11 +262,11 @@ impl JavaString {
                 err!(Some(1));
             } else if first < 128 {
                 // Pass ASCII through directly.
-                decoded.push(first);
+                decoded.write_all(&[first])?;
             } else if first == 0xc0 {
                 // modified UTF-8 encoding of null character
                 match next!() {
-                    0x80 => decoded.push(0),
+                    0x80 => decoded.write_all(&[0])?,
                     _ => err!(Some(1)),
                 }
             } else {
@@ -180,7 +275,7 @@ impl JavaString {
                 match w {
                     // Two-byte sequences can be used directly.
                     2 => {
-                        decoded.extend([first, second]);
+                        decoded.write_all(&[first, second])?;
                     }
                     3 => {
                         let third = next_cont!(Some(2));
@@ -193,7 +288,7 @@ impl JavaString {
                             | (0xee..=0xef, 0x80..=0xbf)
                             // Second half of a surrogate pair without a preceding first half, also pass this through.
                             | (0xed, 0xb0..=0xbf)
-                            => decoded.extend([first, second, third]),
+                            => decoded.write_all(&[first, second, third])?,
                             // First half of a surrogate pair
                             (0xed, 0xa0..=0xaf) => {
                                 // Peek ahead and try to pair the first half of surrogate pair with
@@ -203,12 +298,12 @@ impl JavaString {
                                     if *sixth & !CONT_MASK == TAG_CONT =>
                                         {
                                             let s = dec_surrogates(second, third, *fifth, *sixth);
-                                            decoded.extend(s);
+                                            decoded.write_all(&s)?;
                                             offset += 3;
                                         }
                                     _ => {
                                         // No second half, append the first half directly.
-                                        decoded.extend([first, second, third]);
+                                        decoded.write_all(&[first, second, third])?;
                                     }
                                 }
                             }
@@ -220,10 +315,7 @@ impl JavaString {
             }
         }
 
-        unsafe {
-            // SAFETY: we built a semi UTF-8 encoded string
-            Ok(JavaString::from_semi_utf8_unchecked(decoded))
-        }
+        Ok(())
     }
 
     /// Converts to Java's [modified UTF-8](https://docs.oracle.com/javase/8/docs/api/java/io/DataInput.html#modified-utf-8) format.
@@ -237,6 +329,35 @@ impl JavaString {
         } else {
             self.to_modified_utf8_internal()
         }
+    }
+}
+
+#[derive(Debug)]
+pub enum IoOrUtf8Error {
+    Io(std::io::Error),
+    Utf8(Utf8Error),
+}
+
+impl Display for IoOrUtf8Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IoOrUtf8Error::Io(e) => e.fmt(f),
+            IoOrUtf8Error::Utf8(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for IoOrUtf8Error {}
+
+impl From<std::io::Error> for IoOrUtf8Error {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<Utf8Error> for IoOrUtf8Error {
+    fn from(value: Utf8Error) -> Self {
+        Self::Utf8(value)
     }
 }
 
@@ -265,8 +386,10 @@ fn dec_surrogates(second: u8, third: u8, fifth: u8, sixth: u8) -> [u8; 4] {
 
 #[inline]
 fn is_valid_cesu8(text: &JavaStr) -> bool {
-    text.bytes()
-        .all(|b| b != 0 && ((b & !CONT_MASK) == TAG_CONT || utf8_char_width(b) <= 3))
+    text.is_ascii()
+        || text
+            .bytes()
+            .all(|b| b != 0 && ((b & !CONT_MASK) == TAG_CONT || utf8_char_width(b) <= 3))
 }
 
 #[inline]
