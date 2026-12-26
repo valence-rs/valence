@@ -1,0 +1,14 @@
+[package]
+name = "fuzz"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "strings"
+path = "src/strings.rs"
+
+[dependencies]
+honggfuzz = "0.5"
+java_string = { path = "../" }
+
+[workspace]

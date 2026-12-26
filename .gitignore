@@ -16,3 +16,6 @@ flamegraph*.svg
 perf.data
 perf.data.old
 /graph.svg
+hfuzz_target/
+hfuzz_workspace/
+**/fuzz/target

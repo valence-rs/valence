@@ -2444,3 +2444,15 @@ unsafe impl JavaStrSliceIndex for RangeToInclusive<usize> {
         (0..=self.end).get_unchecked_mut(slice)
     }
 }
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for &'a JavaStr {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        loop {
+            let v: &[u8] = arbitrary::Arbitrary::arbitrary(u)?;
+            if let Ok(ret) = JavaStr::from_semi_utf8(v) {
+                return Ok(ret);
+            }
+        }
+    }
+}

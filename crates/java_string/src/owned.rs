@@ -1437,3 +1437,15 @@ impl DoubleEndedIterator for Drain<'_> {
 }
 
 impl FusedIterator for Drain<'_> {}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for JavaString {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        loop {
+            let v: Vec<u8> = arbitrary::Arbitrary::arbitrary(u)?;
+            if let Ok(ret) = JavaString::from_semi_utf8(v) {
+                return Ok(ret);
+            }
+        }
+    }
+}
