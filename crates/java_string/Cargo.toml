@@ -8,10 +8,13 @@ repository.workspace = true
 license.workspace = true
 
 [features]
+default = []
 serde = ["dep:serde"]
+arbitrary = ["dep:arbitrary"]
 
 [dependencies]
 serde = { version = "1.0.200", optional = true }
+arbitrary = { version = "1", optional = true }
 
 [lints]
 workspace = true
